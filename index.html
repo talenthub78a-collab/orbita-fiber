@@ -1693,15 +1693,19 @@ function endpoints(mode) {
   return { mode, method: 'HEAD', ping: () => addQ('img/office.jpg'), down: () => addQ(SITE_FILES[i++ % SITE_FILES.length]), up: null, name: 'this website' };
 }
 
-async function ping1(ep, method) {
-  const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), 3000);
+async function ping1(ep, method, keepSlow) {
+  const ctl = new AbortController(), lim = keepSlow ? 6000 : 3000, to = setTimeout(() => ctl.abort(), lim);
+  const t0 = performance.now();
   try {
-    const t0 = performance.now();
     const res = await fetch(ep.ping(), { method: method || ep.method, cache: 'no-store', signal: ctl.signal });
     const t = performance.now() - t0;
     if (!res.ok) throw new Error('bad');
     res.body && res.body.cancel().catch(() => {});
     return t;
+  } catch (e) {
+    // on a busy line a slow answer is still an answer: count it as the time waited
+    if (keepSlow && ctl.signal.aborted) return lim;
+    throw e;
   } finally { clearTimeout(to); }
 }
 
@@ -1726,7 +1730,7 @@ async function measurePing(ep) {
 // Ping again while the line is busy ("loaded latency", like Speedtest's download and upload ping).
 function loadedPing(ep) {
   const s = []; let on = ep.mode !== 'site' || ep.method === 'HEAD';
-  (async () => { await sleep(1000); while (on) { try { s.push(await ping1(ep)); } catch (e) {} await sleep(250); } })();
+  (async () => { await sleep(1000); while (on) { try { const t = await ping1(ep, null, true); if (on) s.push(t); } catch (e) {} await sleep(250); } })();
   return () => { on = false; return s.length ? median(s) : null; };
 }
 
@@ -1774,21 +1778,39 @@ function measureDown(ep, onRate) {
   return runPhase(() => bytes, onRate, () => Array.from({ length: 6 }, stream), () => { stop = true; ctl.abort(); }, { trim: true });
 }
 
+// Upload: XHR reports bytes as they leave, so the speed is counted smoothly (like Speedtest).
+// If the server refuses that kind of request, fall back to plain fetch and count finished pieces.
+let upMethod = 'xhr';
 function measureUp(ep, onRate) {
   const block = crypto.getRandomValues(new Uint8Array(65536));
   const blobOf = n => new Blob(Array.from({ length: Math.max(1, Math.round(n / 65536)) }, () => block));
-  let bytes = 0, lastAt = 0, stop = false, size = 262144; const ctl = new AbortController();
+  const piece = blobOf(2097152); // 2 MB
+  let done = 0, lastAt = 0, stop = false; const live = new Set(), xhrs = new Set(); const ctl = new AbortController();
+  function viaXhr() {
+    return new Promise((res, rej) => {
+      const x = new XMLHttpRequest(), st = { n: 0 }; live.add(st); xhrs.add(x);
+      x.upload.onprogress = e => { st.n = e.loaded; };
+      x.onload = () => { live.delete(st); xhrs.delete(x); if (x.status >= 200 && x.status < 400) { done += piece.size; lastAt = performance.now(); res(); } else rej(new Error('bad')); };
+      x.onerror = x.onabort = x.ontimeout = () => { live.delete(st); xhrs.delete(x); if (!stop) done += st.n; rej(Object.assign(new Error('xhr'), { early: st.n === 0 })); };
+      x.open('POST', ep.up()); x.send(piece);
+    });
+  }
+  async function viaFetch() {
+    const r = await fetch(ep.up(), { method: 'POST', body: piece, cache: 'no-store', signal: ctl.signal });
+    if (!r.ok) throw new Error('bad');
+    if (!stop) { done += piece.size; lastAt = performance.now(); }
+  }
   async function stream() {
     while (!stop) {
-      const body = blobOf(size), t0 = performance.now();
-      const res = await fetch(ep.up(), { method: 'POST', body, cache: 'no-store', signal: ctl.signal });
-      if (!res.ok) throw new Error('bad');
-      if (stop) break;
-      bytes += body.size; lastAt = performance.now();
-      if (lastAt - t0 < 400 && size < 8388608) size *= 2; // bigger pieces on fast lines
+      if (upMethod === 'xhr') {
+        try { await viaXhr(); } catch (e) { if (stop) break; if (e.early && done === 0) { upMethod = 'fetch'; continue; } throw e; }
+      } else await viaFetch();
     }
   }
-  return runPhase(() => bytes, onRate, () => Array.from({ length: 6 }, stream), () => { stop = true; ctl.abort(); }, { lastAt: () => lastAt });
+  const getB = () => { let b = done; live.forEach(s => b += s.n); return b; };
+  return runPhase(getB, onRate, () => Array.from({ length: 6 }, stream),
+    () => { stop = true; ctl.abort(); xhrs.forEach(x => { try { x.abort(); } catch (e) {} }); },
+    upMethod === 'xhr' ? { trim: true } : { lastAt: () => lastAt });
 }
 
 async function lineInfo(ep) {
@@ -1830,7 +1852,7 @@ stGo.addEventListener('click', async () => {
       lp = loadedPing(ep);
       try { up = await measureUp(ep, m => { stScale(m); stG.set(m); $('b', rU).textContent = fmtS(m); }); } catch (e) { up = null; }
       lat.up.textContent = fmtMs(lp());
-      if (up != null) $('b', rU).textContent = fmtS(up); else { $('b', rU).textContent = '—'; $('small', rU).textContent = 'n/a'; }
+      if (up != null) { $('b', rU).textContent = fmtS(up); rU.title = 'Measured with ' + upMethod; } else { $('b', rU).textContent = '—'; $('small', rU).textContent = 'n/a'; }
       rU.classList.remove('act');
       await new Promise(r => stG.to(down, 600, r));
     } else {
